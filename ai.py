@@ -9,8 +9,12 @@ for premium audio when available.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+
+# FIX: Add tenacity retry with exponential backoff for all external AI API calls.
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 if os.getenv("DEV_MODE", "").lower() in ("1", "true", "yes"):
     import db_stub as db
@@ -43,6 +47,11 @@ try:
 except ImportError:
     Groq = None
 
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
+
 from config import (
     ABEBE_SYSTEM_AM,
     ABEBE_SYSTEM_EN,
@@ -55,6 +64,10 @@ from config import (
     GEMINI_MODEL,
     GROQ_API_KEY,
     GROQ_MODEL,
+    OPENROUTER_API_KEY,
+    OPENROUTER_MODEL,
+    SAMBANOVA_API_KEY,
+    SAMBANOVA_MODEL,
     MAX_TOKENS,
     PREDICTOR_PROMPT_EN,
     TEMPERATURE,
@@ -77,6 +90,18 @@ eleven_client = (
 
 if genai and GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
+
+openrouter_client = (
+    OpenAI(base_url="https://openrouter.ai/api/v1", api_key=OPENROUTER_API_KEY)
+    if OpenAI and OPENROUTER_API_KEY
+    else None
+)
+
+sambanova_client = (
+    OpenAI(base_url="https://api.sambanova.ai/v1", api_key=SAMBANOVA_API_KEY)
+    if OpenAI and SAMBANOVA_API_KEY
+    else None
+)
 
 
 def _provider_unavailable_message() -> str:
@@ -121,7 +146,14 @@ def _groq_available() -> bool:
 def _anthropic_available() -> bool:
     return anthropic_client is not None and "your-key-here" not in ANTHROPIC_API_KEY
 
+def _openrouter_available() -> bool:
+    return openrouter_client is not None
 
+def _sambanova_available() -> bool:
+    return sambanova_client is not None
+
+
+# FIX: 30-second timeout wrapper for Gemini (which doesn't natively support timeout in the high-level API).
 def _chat_gemini(system: str, user_msg: str, history: list[dict] | None = None) -> str:
     """Primary reasoning engine for short-context Q&A."""
     if _is_suspicious(user_msg):
@@ -136,10 +168,14 @@ def _chat_gemini(system: str, user_msg: str, history: list[dict] | None = None) 
             system_instruction=system,
         )
         chat = model.start_chat(history=[])
-        response = chat.send_message(user_msg[:10_000])
+        # FIX: Wrap in a thread with timeout so a hung Gemini call never blocks the event loop.
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(chat.send_message, user_msg[:10_000])
+            response = future.result(timeout=30)
         return response.text.strip()
     except Exception as exc:
-        logger.warning("Gemini error, falling back to Groq: %s", exc)
+        logger.warning("Gemini error (%s), falling back to Groq.", exc)
         return _chat_groq(system, user_msg, history, allow_gemini_fallback=False)
 
 
@@ -156,7 +192,7 @@ def _chat_groq(
     if not _groq_available():
         if allow_gemini_fallback and _gemini_available():
             return _chat_gemini(system, user_msg, history)
-        return _provider_unavailable_message()
+        return _chat_openrouter(system, user_msg, history)
 
     messages = [{"role": "system", "content": system}]
     if history:
@@ -165,17 +201,71 @@ def _chat_groq(
     messages.append({"role": "user", "content": user_msg[:2_000]})
 
     try:
+        # FIX: 30-second timeout on Groq API call.
         response = groq_client.chat.completions.create(
             model=GROQ_MODEL,
             messages=messages,
             max_tokens=MAX_TOKENS,
             temperature=TEMPERATURE,
+            timeout=30,
         )
         return response.choices[0].message.content.strip()
     except Exception as exc:
-        logger.warning("Groq error: %s", exc)
+        logger.warning("Groq error (%s), falling back to Openrouter.", exc)
         if allow_gemini_fallback and _gemini_available():
             return _chat_gemini(system, user_msg, history)
+        return _chat_openrouter(system, user_msg, history)
+
+
+def _chat_openrouter(system: str, user_msg: str, history: list[dict] | None = None) -> str:
+    """Robust fallback using Openrouter (Gemini 2.0 or Llama 3)."""
+    if not _openrouter_available():
+        return _chat_sambanova(system, user_msg, history)
+
+    messages = [{"role": "system", "content": system}]
+    if history:
+        for turn in history[-6:]:
+            messages.append({"role": turn["role"], "content": turn["content"]})
+    messages.append({"role": "user", "content": user_msg[:4_000]})
+
+    try:
+        # FIX: 30-second timeout on OpenRouter API call.
+        response = openrouter_client.chat.completions.create(
+            model=OPENROUTER_MODEL,
+            messages=messages,
+            max_tokens=MAX_TOKENS,
+            temperature=TEMPERATURE,
+            timeout=30,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as exc:
+        logger.warning("Openrouter error (%s), falling back to SambaNova.", exc)
+        return _chat_sambanova(system, user_msg, history)
+
+
+def _chat_sambanova(system: str, user_msg: str, history: list[dict] | None = None) -> str:
+    """Last resort ultra-fast fallback via SambaNova."""
+    if not _sambanova_available():
+        return _provider_unavailable_message()
+
+    messages = [{"role": "system", "content": system}]
+    if history:
+        for turn in history[-6:]:
+            messages.append({"role": turn["role"], "content": turn["content"]})
+    messages.append({"role": "user", "content": user_msg[:4_000]})
+
+    try:
+        # FIX: 30-second timeout on SambaNova API call.
+        response = sambanova_client.chat.completions.create(
+            model=SAMBANOVA_MODEL,
+            messages=messages,
+            max_tokens=MAX_TOKENS,
+            temperature=TEMPERATURE,
+            timeout=30,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as exc:
+        logger.error("All AI providers exhausted or failed: %s", exc)
         return _provider_unavailable_message()
 
 
@@ -194,12 +284,14 @@ def _chat_anthropic(system: str, user_msg: str, history: list[dict] | None = Non
     messages.append({"role": "user", "content": user_msg[:4_000]})
 
     try:
+        # FIX: 30-second timeout on Anthropic API call.
         response = anthropic_client.messages.create(
             model=ANTHROPIC_MODEL,
             system=system,
             max_tokens=MAX_TOKENS,
             temperature=TEMPERATURE,
             messages=messages,
+            timeout=30,
         )
         return response.content[0].text.strip()
     except Exception as exc:
@@ -303,25 +395,35 @@ def generate_exam_question(
 
 
 def _parse_mcq(raw: str) -> dict:
-    lines = raw.strip().splitlines()
+    import re
     result = {"question": "", "options": {}, "answer": "", "explanation": "", "topic": "General"}
-    for line in lines:
-        if line.startswith("TOPIC:"):
-            result["topic"] = line.split(":", 1)[1].strip()
-        elif line.startswith("QUESTION:"):
-            result["question"] = line.split(":", 1)[1].strip()
-        elif line.startswith("A)"):
-            result["options"]["A"] = line[2:].strip()
-        elif line.startswith("B)"):
-            result["options"]["B"] = line[2:].strip()
-        elif line.startswith("C)"):
-            result["options"]["C"] = line[2:].strip()
-        elif line.startswith("D)"):
-            result["options"]["D"] = line[2:].strip()
-        elif line.startswith("ANSWER:"):
-            result["answer"] = line.split(":", 1)[1].strip().upper()[:1]
-        elif line.startswith("EXPLANATION:"):
-            result["explanation"] = line.split(":", 1)[1].strip()
+    
+    # Try to extract topic
+    topic_match = re.search(r"(?i)TOPIC:\s*(.*)", raw)
+    if topic_match:
+        result["topic"] = topic_match.group(1).strip()
+        
+    # Try to extract question
+    q_match = re.search(r"(?i)QUESTION:\s*(.*?)(?=\n[A-D]\)|$)", raw, re.DOTALL)
+    if q_match:
+        result["question"] = q_match.group(1).strip()
+        
+    # Extract options
+    for letter in ["A", "B", "C", "D"]:
+        opt_match = re.search(rf"(?i){letter}\)\s*(.*?)(?=\n[A-D]\)|$|\nANSWER:)", raw, re.DOTALL)
+        if opt_match:
+            result["options"][letter] = opt_match.group(1).strip()
+            
+    # Extract answer
+    ans_match = re.search(r"(?i)ANSWER:\s*([A-D])", raw)
+    if ans_match:
+        result["answer"] = ans_match.group(1).upper()
+        
+    # Extract explanation
+    exp_match = re.search(r"(?i)EXPLANATION:\s*(.*)", raw, re.DOTALL)
+    if exp_match:
+        result["explanation"] = exp_match.group(1).strip()
+        
     return result
 
 

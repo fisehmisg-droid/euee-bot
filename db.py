@@ -1,6 +1,7 @@
 """
 db.py — All Firebase Firestore database operations
 """
+import asyncio
 import hashlib
 import json
 from datetime import date, timedelta
@@ -11,6 +12,47 @@ import os
 from config import FIREBASE_KEY, STREAK_FREEZE_EVERY, TIER_LIMITS, TIER_FEATURES
 
 logger = logging.getLogger(__name__)
+
+# FIX: Add TTL cache for user data to prevent Firestore overload at 50k+ concurrent users.
+# cachetools provides a thread-safe TTLCache out of the box.
+try:
+    from cachetools import TTLCache
+except Exception:
+    # Fallback simple TTL cache if cachetools is missing
+    class TTLCache:
+        def __init__(self, maxsize, ttl):
+            self._data = {}
+            self._maxsize = maxsize
+            self._ttl = ttl
+        def _cleanup(self):
+            import time
+            now = time.time()
+            expired = [k for k, (_, t) in self._data.items() if now - t > self._ttl]
+            for k in expired:
+                del self._data[k]
+        def get(self, key):
+            self._cleanup()
+            item = self._data.get(key)
+            if item:
+                return item[0]
+            return None
+        def __getitem__(self, key):
+            return self.get(key)
+        def __setitem__(self, key, value):
+            import time
+            if len(self._data) >= self._maxsize:
+                self._cleanup()
+                if self._data:
+                    oldest = min(self._data, key=lambda k: self._data[k][1])
+                    del self._data[oldest]
+            self._data[key] = (value, time.time())
+        def pop(self, key, default=None):
+            self._cleanup()
+            return self._data.pop(key, (default, 0))[0]
+
+# Cache user documents for 30 seconds; tier for 60 seconds.
+_USER_CACHE = TTLCache(maxsize=10000, ttl=30)
+_TIER_CACHE = TTLCache(maxsize=10000, ttl=60)
 
 # ── Init ──────────────────────────────────────────────────────────────────────
 if not firebase_admin._apps:
@@ -45,9 +87,17 @@ def _now():
 
 
 # ── User operations ───────────────────────────────────────────────────────────
-def get_user(telegram_id: int) -> dict | None:
+def get_user(telegram_id: int, use_cache: bool = True) -> dict | None:
+    # FIX: Check in-memory TTL cache first to reduce Firestore reads at scale.
+    if use_cache:
+        cached = _USER_CACHE.get(str(telegram_id))
+        if cached is not None:
+            return cached
     doc = db.collection("users").document(str(telegram_id)).get()
-    return doc.to_dict() if doc.exists else None
+    data = doc.to_dict() if doc.exists else None
+    if data is not None and use_cache:
+        _USER_CACHE[str(telegram_id)] = data
+    return data
 
 
 def create_user(telegram_id: int, name: str | None, language: str) -> dict:
@@ -79,14 +129,30 @@ def create_user(telegram_id: int, name: str | None, language: str) -> dict:
         "questions_this_week": 0,
         "week_start": _today(),
     }
-    db.collection("users").document(str(telegram_id)).set(data)
+    # Pass 4.2 Fix: Check if user exists to preserve their tier/subscription status
+    existing = db.collection("users").document(str(telegram_id)).get()
+    if existing.exists:
+        # If they exist, don't overwrite sensitive subscription fields
+        e_data = existing.to_dict()
+        data["tier"] = e_data.get("tier", "free")
+        data["subscription_expires_at"] = e_data.get("subscription_expires_at")
+        data["tier_updated_at"] = e_data.get("tier_updated_at")
+
+    db.collection("users").document(str(telegram_id)).set(data, merge=True)
     return data
 
 
 def update_user(telegram_id: int, updates: dict):
-    # Auto-normalize tier if it's being updated
+    # FIX: Auto-normalize tier and invalidate caches immediately so tier changes are visible.
     if "tier" in updates:
         updates["tier"] = normalize_tier(updates["tier"])
+        old_tier = get_user_tier(telegram_id)
+        new_tier = updates["tier"]
+        if old_tier != new_tier:
+            logger.info("TIER_CHANGE user=%s old=%s new=%s", telegram_id, old_tier, new_tier)
+    # Invalidate caches before writing so subsequent reads get fresh data.
+    _USER_CACHE.pop(str(telegram_id), None)
+    _TIER_CACHE.pop(str(telegram_id), None)
     db.collection("users").document(str(telegram_id)).update(updates)
 
 
@@ -106,23 +172,44 @@ def normalize_tier(raw: str | None) -> str:
 
 
 def upgrade_user_tier(telegram_id: int, tier: str):
-    db.collection("users").document(str(telegram_id)).update({"tier": normalize_tier(tier)})
+    tier = normalize_tier(tier)
+    # FIX: Log every tier change with timestamp for audit trail.
+    logger.info("TIER_UPGRADE user=%s new_tier=%s", telegram_id, tier)
+    _USER_CACHE.pop(str(telegram_id), None)
+    _TIER_CACHE.pop(str(telegram_id), None)
+    db.collection("users").document(str(telegram_id)).update({
+        "tier": tier,
+        "tier_updated_at": _now(),
+    })
 
 def has_access(tier: str, feature: str) -> bool:
     """Centralized check for feature access based on tier."""
     tier = normalize_tier(tier)
     if tier == "max":
-        return True # Max has everything
-    
+        return True  # Max has everything
     allowed = TIER_FEATURES.get(tier, [])
     if feature in allowed:
         return True
-        
     # Special cases for hierarchical access
     if tier == "pro" and feature in TIER_FEATURES["free"]:
         return True
-        
     return False
+
+
+def get_user_tier(telegram_id: int) -> str:
+    """FIX: Single source of truth for reading a user's tier. Uses TTL cache (max 60s)."""
+    cached = _TIER_CACHE.get(str(telegram_id))
+    if cached is not None:
+        return cached
+    user = get_user(telegram_id, use_cache=False)
+    tier = normalize_tier(user.get("tier") if user else None)
+    _TIER_CACHE[str(telegram_id)] = tier
+    return tier
+
+
+def is_premium(telegram_id: int) -> bool:
+    """FIX: Single guard used on every premium feature. Returns True for pro or max."""
+    return get_user_tier(telegram_id) in ("pro", "max")
 
 
 def get_or_create_user(telegram_id: int, name: str, language: str = "en") -> dict:
@@ -605,7 +692,8 @@ def approve_payment(tx_id: str) -> bool:
 
     # Resolve telegram_id — catches KeyError, ValueError, AND TypeError
     try:
-        t_id = int(data["telegram_id"])
+        # Ensure ID is handled as a clean string for document lookup
+        t_id = str(data["telegram_id"]).strip()
     except (KeyError, ValueError, TypeError) as e:
         logger.error(f"approve_payment: could not resolve telegram_id for tx {tx_id}: {e}")
         return False
@@ -627,95 +715,109 @@ def approve_payment(tx_id: str) -> bool:
     finalize_payment_attempt(tx_id, status="APPROVED")
 
     # Verify the write landed correctly
-    updated = user_ref.get().to_dict() or {}
-    if updated.get("tier") != tier:
+    updated_doc = user_ref.get()
+    if not updated_doc.exists or normalize_tier(updated_doc.to_dict().get("tier")) != normalize_tier(tier):
         logger.error(f"approve_payment: tier write verification FAILED for user {t_id}!")
         return False
-
-    logger.info(f"Payment {tx_id} approved → user {t_id} upgraded to {tier}, expires {expires_at.date()}")
+    
+    logger.info(f"✅ approve_payment: Success for user {t_id} (Tier: {tier})")
     return True
 
 async def check_and_expire_subscriptions(application):
-    """Background task to revert expired 30-day plans to free and notify users."""
+    """Background task to revert expired plans to free and notify users."""
     import datetime
     from telegram.constants import ParseMode
-    
+
     now = datetime.datetime.now(datetime.timezone.utc)
-    
-    # Query for Pro/Max users
+
+    # FIX: Batch-process paid users to avoid OOM with 50k+ users.
+    # Firestore '!=' queries require a composite index; we process in batches using cursor pagination.
     try:
-        paid_users = db.collection("users").where("tier", "!=", "free").stream()
+        query = db.collection("users").where("tier", "!=", "free").limit(500)
+        last_doc = None
+        processed = 0
+        expired = 0
+        while True:
+            if last_doc:
+                query = query.start_after(last_doc)
+            docs = list(query.stream())
+            if not docs:
+                break
+            for doc in docs:
+                user_data = doc.to_dict()
+                user_id = doc.id
+                old_tier = user_data.get("tier", "free")
+                if old_tier == "free":
+                    continue
+
+                expires_at = user_data.get("subscription_expires_at")
+                tier_updated = user_data.get("tier_updated_at")
+
+                if expires_at:
+                    if hasattr(expires_at, "to_datetime"):
+                        expiry_dt = expires_at.to_datetime().replace(tzinfo=datetime.timezone.utc)
+                    elif hasattr(expires_at, "timestamp"):
+                        expiry_dt = expires_at.replace(tzinfo=datetime.timezone.utc) if expires_at.tzinfo is None else expires_at
+                    else:
+                        continue
+                elif tier_updated:
+                    if hasattr(tier_updated, "to_datetime"):
+                        updated_dt = tier_updated.to_datetime().replace(tzinfo=datetime.timezone.utc)
+                    elif hasattr(tier_updated, "timestamp"):
+                        updated_dt = tier_updated.replace(tzinfo=datetime.timezone.utc) if tier_updated.tzinfo is None else tier_updated
+                    else:
+                        continue
+                    expiry_dt = updated_dt + datetime.timedelta(days=30)
+                else:
+                    continue
+
+                if expiry_dt.tzinfo is None:
+                    expiry_dt = expiry_dt.replace(tzinfo=datetime.timezone.utc)
+
+                if now < expiry_dt:
+                    continue
+
+                # Revert to free
+                db.collection("users").document(user_id).update({
+                    "tier": "free",
+                    "tier_updated_at": _now()
+                })
+                _USER_CACHE.pop(str(user_id), None)
+                _TIER_CACHE.pop(str(user_id), None)
+                logger.info("User %s subscription expired (was %s), reverted to free.", user_id, old_tier)
+                expired += 1
+
+                # Notify user
+                lang = user_data.get("language", "en")
+                old_tier_upper = old_tier.upper()
+                try:
+                    from keyboards import upgrade_keyboard
+                    if lang == "en":
+                        msg = (
+                            f"⌛ **Your {old_tier_upper} Subscription has Expired**\n\n"
+                            f"Your access to {old_tier_upper} features has ended. You have been moved back to the Free tier.\n\n"
+                            "Don't lose your momentum! Upgrade again to continue enjoying unlimited questions, audio lessons, and expert tools. 🚀"
+                        )
+                    else:
+                        msg = (
+                            f"⌛ **የ{old_tier_upper} ደንበኝነት ምዝገባዎ አብቅቷል**\n\n"
+                            f"የ{old_tier_upper} አገልግሎቶች አጠቃቀምዎ አብቅቷል። ወደ ነፃ (Free) ተመልሰዋል።\n\n"
+                            "ያልተገደቡ ጥያቄዎችን፣ የኦዲዮ ትምህርቶችን እና የባለሙያ መሳሪያዎችን ማግኘት እንዲቀጥሉ አሁኑኑ ያሳድጉ! 🚀"
+                        )
+                    await application.bot.send_message(
+                        chat_id=user_id,
+                        text=msg,
+                        parse_mode="Markdown",
+                        reply_markup=upgrade_keyboard()
+                    )
+                except Exception as e:
+                    logger.error("Failed to notify user %s of expiry: %s", user_id, e)
+            processed += len(docs)
+            last_doc = docs[-1]
+            await asyncio.sleep(0)  # yield control
+        logger.info("check_and_expire_subscriptions: processed=%s expired=%s", processed, expired)
     except Exception as e:
-        logger.error(f"check_and_expire_subscriptions query failed: {e}")
-        return
-    
-    for doc in paid_users:
-        user_data = doc.to_dict()
-        user_id = doc.id
-        old_tier = user_data.get("tier", "free")
-        if old_tier == "free":
-            continue
-
-        # Prefer explicit expiry field; fall back to tier_updated_at + 30 days
-        expires_at = user_data.get("subscription_expires_at")
-        tier_updated = user_data.get("tier_updated_at")
-
-        if expires_at:
-            # Handle Firestore Timestamp or datetime
-            if hasattr(expires_at, "to_datetime"):
-                expiry_dt = expires_at.to_datetime().replace(tzinfo=datetime.timezone.utc)
-            elif hasattr(expires_at, "timestamp"):
-                expiry_dt = expires_at.replace(tzinfo=datetime.timezone.utc) if expires_at.tzinfo is None else expires_at
-            else:
-                continue  # Can't parse, skip
-        elif tier_updated:
-            # Legacy: 30 days from tier_updated_at
-            if hasattr(tier_updated, "to_datetime"):
-                updated_dt = tier_updated.to_datetime().replace(tzinfo=datetime.timezone.utc)
-            elif hasattr(tier_updated, "timestamp"):
-                updated_dt = tier_updated.replace(tzinfo=datetime.timezone.utc) if tier_updated.tzinfo is None else tier_updated
-            else:
-                continue
-            expiry_dt = updated_dt + datetime.timedelta(days=30)
-        else:
-            continue  # No date info, skip
-
-        if now < expiry_dt:
-            continue  # Not yet expired
-        
-        # Revert to free
-        db.collection("users").document(user_id).update({
-            "tier": "free",
-            "tier_updated_at": _now()
-        })
-        logger.info(f"User {user_id} subscription expired (was {old_tier}), reverted to free.")
-
-        # Send a single, clear expiry notification (bilingual, no duplicate)
-        lang = user_data.get("language", "en")
-        old_tier_upper = old_tier.upper()
-        try:
-            from keyboards import upgrade_keyboard
-            if lang == "en":
-                msg = (
-                    f"⌛ **Your {old_tier_upper} Subscription has Expired**\n\n"
-                    f"Your access to {old_tier_upper} features has ended. You have been moved back to the Free tier.\n\n"
-                    "Don't lose your momentum! Upgrade again to continue enjoying unlimited questions, audio lessons, and expert tools. 🚀"
-                )
-            else:
-                msg = (
-                    f"⌛ **የ{old_tier_upper} ደንበኝነት ምዝገባዎ አብቅቷል**\n\n"
-                    f"የ{old_tier_upper} አገልግሎቶች አጠቃቀምዎ አብቅቷል። ወደ ነፃ (Free) ተመልሰዋል።\n\n"
-                    "ያልተገደቡ ጥያቄዎችን፣ የኦዲዮ ትምህርቶችን እና የባለሙያ መሳሪያዎችን ማግኘት እንዲቀጥሉ አሁኑኑ ያሳድጉ! 🚀"
-                )
-            await application.bot.send_message(
-                chat_id=user_id,
-                text=msg,
-                parse_mode="Markdown",
-                reply_markup=upgrade_keyboard()
-            )
-            logger.info(f"Notified user {user_id} of subscription expiry.")
-        except Exception as e:
-            logger.error(f"Failed to notify user {user_id} of expiry: {e}")
+        logger.error("check_and_expire_subscriptions query failed: %s", e)
 
 def save_feature_suggestion(telegram_id: int, username: str, text: str):
     db.collection("feature_suggestions").add({

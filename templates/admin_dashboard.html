@@ -678,16 +678,20 @@
       </div>
     </div>
 
+    <!-- Login Modal (Pass 3.5 Fix) -->
+    <div id="login-modal" style="position:fixed;inset:0;background:rgba(0,0,0,0.9);z-index:1000;display:none;align-items:center;justify-content:center;backdrop-filter:blur(10px)">
+      <div class="card" style="width:100%;max-width:400px;padding:32px;text-align:center">
+        <div style="font-size:40px;margin-bottom:16px">🔐</div>
+        <h2 style="margin-bottom:8px">Authentication Required</h2>
+        <p style="color:var(--text3);font-size:0.85rem;margin-bottom:24px">Access restricted to authorized personnel.</p>
+        <input type="password" id="login-token" placeholder="Enter Admin Token" style="width:100%;padding:12px;background:var(--surface2);border:1px solid var(--border2);color:#fff;border-radius:var(--radius-sm);margin-bottom:20px;outline:none" onkeyup="if(event.key==='Enter')attemptLogin()">
+        <button class="btn btn-approve" style="width:100%;padding:12px" onclick="attemptLogin()">Login to Command Center</button>
+      </div>
+    </div>
+
     <div class="toast" id="toast"></div>
 
     <script>
-      const TOKEN_PARAM = new URLSearchParams(location.search).get("token");
-      if (TOKEN_PARAM) {
-        sessionStorage.setItem("abebe_admin_token", TOKEN_PARAM);
-        history.replaceState({}, "", location.pathname);
-      }
-
-      let ADMIN_TOKEN = sessionStorage.getItem("abebe_admin_token");
       const API = "/api/admin";
 
       function showToast(msg, type = "success") {
@@ -697,23 +701,37 @@
         setTimeout(() => (t.className = "toast"), 3000);
       }
 
-      async function secureFetch(url, options = {}) {
-        if (!ADMIN_TOKEN) {
-          throw new Error("Admin token required. Open /admin?token=YOUR_TOKEN first.");
+      async function attemptLogin() {
+        const token = document.getElementById("login-token").value;
+        if (!token) return;
+        try {
+          const res = await fetch(API + "/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+          });
+          if (res.ok) {
+            document.getElementById("login-modal").style.display = "none";
+            loadDashboard();
+            showToast("Authenticated successfully");
+          } else {
+            showToast("Invalid admin token", "error");
+          }
+        } catch (e) {
+          showToast("Login failed", "error");
         }
+      }
 
-        options.headers = {
-          ...options.headers,
-          Authorization: `Bearer ${ADMIN_TOKEN}`,
-        };
+      function showLogin() {
+        document.getElementById("login-modal").style.display = "flex";
+        document.getElementById("login-token").focus();
+      }
 
+      async function secureFetch(url, options = {}) {
         try {
           const res = await fetch(url, options);
           if (res.status === 401 || res.status === 403) {
-            sessionStorage.removeItem("abebe_admin_token");
-            ADMIN_TOKEN = null;
-            showToast("Session expired or invalid token", "error");
-            setTimeout(() => location.reload(), 1000);
+            showLogin();
             throw new Error("Unauthorized");
           }
           if (!res.ok) {
@@ -723,7 +741,9 @@
           return res;
         } catch (err) {
           console.error("Fetch error:", err);
-          showToast(err.message || "Network error", "error");
+          if (!err.message.includes("Unauthorized")) {
+            showToast(err.message || "Network error", "error");
+          }
           throw err;
         }
       }
@@ -845,8 +865,6 @@
           console.error(e);
           if (e.message.includes("429")) {
             showToast("Too many attempts. Please wait an hour.", "error");
-          } else {
-            showToast("Failed to load dashboard", "error");
           }
         }
       }
@@ -854,8 +872,10 @@
       async function handlePay(txId, action) {
         if (!confirm(`${action.toUpperCase()} this upgrade?`)) return;
         try {
-          const res = await secureFetch(`${API}/payments/${txId}/${action}`, {
+          const res = await secureFetch(`${API}/payments/${action}`, {
             method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tx_id: txId })
           });
           if (res.ok) {
             showToast(`Upgrade ${action}ed successfully`);
@@ -885,10 +905,10 @@
         }
       }
 
-      function logout() {
-        sessionStorage.removeItem("abebe_admin_token");
-        localStorage.removeItem("abebe_admin_token");
-        ADMIN_TOKEN = null;
+      async function logout() {
+        try {
+          await fetch(API + "/logout", { method: "POST" });
+        } catch (e) {}
         location.reload();
       }
 
@@ -923,8 +943,6 @@
                   .join("");
         } catch (e) {
           console.error("Failed to load notes", e);
-          const ntb = document.getElementById("notes-tbody");
-          ntb.innerHTML = `<tr><td class="empty-row" colspan="5">Failed to load notes</td></tr>`;
         }
       }
 

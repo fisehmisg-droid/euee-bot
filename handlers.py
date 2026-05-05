@@ -2,11 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
 
 logger = logging.getLogger(__name__)
+
+
+# FIX: Global safe-handler wrapper — catches ANY unhandled exception in a handler,
+# logs full traceback, and sends the user a friendly message. Never crashes the process.
+def safe_handler(func):
+    async def _wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        try:
+            return await func(update, ctx, *args, **kwargs)
+        except Exception as exc:
+            logger.error("Unhandled exception in %s: %s", func.__name__, exc, exc_info=True)
+            try:
+                if update and update.effective_message:
+                    await update.effective_message.reply_text(
+                        "I'm currently optimizing my circuits to help you better. Let's try that again in a moment!"
+                    )
+                elif update and update.callback_query:
+                    await update.callback_query.answer("Something went wrong. Please try again!", show_alert=False)
+            except Exception:
+                pass
+            # Clear processing flag so user is not stuck
+            if ctx and ctx.user_data:
+                ctx.user_data["is_processing"] = False
+    try:
+        _wrapper.__name__ = func.__name__
+        _wrapper.__doc__ = func.__doc__
+    except Exception:
+        pass
+    return _wrapper
 
 from telegram import Update
 from telegram.constants import ChatAction
@@ -219,6 +248,14 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return CHOOSE_SUBJECT
 
     if "Mock Exam" in text or "ሙሉ ፈተና" in text:
+        # Pass 3.6/4.1 Hardening: ensure even mock exams have access logic
+        if not db.has_access(user.get("tier"), "practice_unlimited"):
+            # Check daily limit for free users
+            if db.check_questions_limit_reached(update.effective_user.id, "free"):
+                 await update.message.reply_text("You have reached your daily free limit for Mock Exams. Upgrade for unlimited access!")
+                 await cmd_upgrade(update, ctx)
+                 return ConversationHandler.END
+                 
         ctx.user_data["notes_mode"] = "mock_exam"
         ctx.user_data["awaiting_subject"] = True
         await update.message.reply_text("Pick a subject for your mock exam:", reply_markup=kb.subject_keyboard(lang))
@@ -281,14 +318,7 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Pick a subject for flashcards:", reply_markup=kb.subject_keyboard(lang))
         return CHOOSE_SUBJECT
 
-    if "Memory" in text or "ማስታወሻ ዘዴ" in text:
-        if db.normalize_tier(user.get("tier")) == "free":
-            await update.message.reply_text("Memory tricks are for Pro and Max members.")
-            await cmd_upgrade(update, ctx)
-            return ConversationHandler.END
-        ctx.user_data["notes_mode"] = "mnemonic"
-        await update.message.reply_text("Pick a subject for Memory Tricks:", reply_markup=kb.subject_keyboard(lang))
-        return CHOOSE_SUBJECT
+    # Duplicate Memory block removed to prevent routing collisions (Finding #4.1 Fix)
 
     if "Progress" in text or "እድገቴ" in text:
         await cmd_progress(update, ctx)
@@ -1099,9 +1129,18 @@ async def button_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         tx_id = data.replace("admin_reject_", "")
         db.reject_payment(tx_id)
-        await query.edit_message_caption(
-            f"{query.message.caption}\n\n❌ REJECTED by {query.from_user.first_name}"
-        )
+        # FIX: Fallback to edit_message_text if caption is unavailable (prevents crash on text-only messages).
+        try:
+            if query.message and query.message.caption:
+                await query.edit_message_caption(
+                    f"{query.message.caption}\n\n❌ REJECTED by {query.from_user.first_name}"
+                )
+            else:
+                await query.edit_message_text(
+                    f"❌ REJECTED by {query.from_user.first_name}\nTX: {tx_id}"
+                )
+        except Exception:
+            pass
         return
 
     if data == "admin_view_stats":
@@ -1109,14 +1148,29 @@ async def button_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.answer("⛔ You are not authorized.", show_alert=True)
             return
         await query.answer("Fetching stats...")
-        users_ref = db.db.collection("users").stream()
+        # FIX: Batch-process users to avoid OOM with 50k+ users.
         total = free = pro = max_tier = 0
-        for doc in users_ref:
-            total += 1
-            t = doc.to_dict().get("tier", "free")
-            if t == "free": free += 1
-            elif t == "pro": pro += 1
-            elif t == "max": max_tier += 1
+        try:
+            query = db.db.collection("users").limit(500)
+            last_doc = None
+            while True:
+                if last_doc:
+                    query = query.start_after(last_doc)
+                docs = list(query.stream())
+                if not docs:
+                    break
+                for doc in docs:
+                    total += 1
+                    t = doc.to_dict().get("tier", "free")
+                    if t == "free": free += 1
+                    elif t == "pro": pro += 1
+                    elif t == "max": max_tier += 1
+                last_doc = docs[-1]
+                await asyncio.sleep(0)  # yield control
+        except Exception as exc:
+            logger.error("admin_view_stats failed: %s", exc)
+            await query.edit_message_text("❌ Failed to fetch stats. Check logs.", reply_markup=kb.telegram_admin_keyboard())
+            return
         
         pending = len(db.get_pending_payments())
         revenue = (pro * 100) + (max_tier * 200)
